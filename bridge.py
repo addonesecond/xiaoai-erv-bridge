@@ -316,6 +316,9 @@ class Bridge:
                                   changes, self.status)
             if self.command_delay:
                 time.sleep(self.command_delay)
+            # 松下云有数秒延迟：轮询回读直到云状态真的变成目标值，
+            # 再强制上报米家，避免回读太早把旧的 on 又报回去。
+            self._wait_for_state(changes, timeout=12.0)
             self.refresh()
             if self.bemfa:
                 self.bemfa.publish_state(self.state_message())
@@ -323,6 +326,23 @@ class Bridge:
                 self.last_publish_at = time.time()
         except PanasonicError as exc:
             LOG.error("控制失败: %s", exc)
+
+    def _wait_for_state(self, changes: dict, timeout: float = 12.0) -> None:
+        """下发后轮询回读，直到云端状态匹配目标字段（runSta/airVo）。"""
+        deadline = time.time() + timeout
+        last_seen = None
+        while time.time() < deadline:
+            try:
+                st = self.cloud.get_status(self.device_id, self.token, self.protocol)
+                last_seen = {k: self.cloud.int_value(st, k) for k in changes}
+                if all(self.cloud.int_value(st, k) == v for k, v in changes.items()):
+                    LOG.info("云端已确认目标状态: %s", changes)
+                    return
+            except PanasonicError as exc:
+                LOG.debug("回读状态失败: %s", exc)
+            time.sleep(1.0)
+        LOG.warning("等待 %gs 后云端仍未确认: 目标=%s 实际=%s",
+                    timeout, changes, last_seen)
 
     # ---------- 后台线程 ----------
     def _poll_loop(self) -> None:
